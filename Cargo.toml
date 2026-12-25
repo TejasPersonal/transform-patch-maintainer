@@ -1,0 +1,15 @@
+[package]
+name = "transform-patch-maintainer"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Restorable file patch maintainer that reconciles transforms against snapshots and external edits with atomic writes"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/TejasPersonal/transform-patch-maintainer"
+readme = "README.md"
+keywords = ["filesystem", "patch", "atomic", "sync", "reconcile"]
+categories = ["filesystem"]
+
+[dependencies]
+atomic-write-file = "0.3.1"
+thiserror = "2"
