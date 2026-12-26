@@ -1,95 +1,67 @@
 # transform-patch-maintainer
 
-A small Rust library for persistent, restorable file patches. It reconciles a transform function against a saved original snapshot, a snapshot of the last transformed output, and any external edits made to the target file, using atomic file writes via [`atomic-write-file`](https://crates.io/crates/atomic-write-file).
+A Rust library to apply dynamic, restorable and atomic file patches.
+It reconciles a transform function against a saved original snapshot, a snapshot of the last transformed output, and any external edits made to the target file, using atomic file writes via atomic-write-file.
 
-## How it works
+## Overview
 
-A `Patcher` tracks three paths:
+`Patcher` tracks three files:
 
-- **`target`**: the file you want to keep patched.
-- **`snapshot`**: the original, unpatched contents of `target`.
-- **`modified_snapshot`**: the last contents written by the transform.
+- **target**: the live file being patched or restored.
+- **snapshot**: the original, unpatched baseline contents.
+- **modified snapshot**: the last patched contents written by `Patcher::sync`.
 
-When `Patcher::sync` runs:
+When `Patcher::sync` runs, it compares the current target file against `modified_snapshot` (unless overridden via `LiveState`):
 
-1. It reads `target` and `modified_snapshot` (a missing `modified_snapshot` is treated as unpatched).
-2. **No `modified_snapshot`, or `target` differs from `modified_snapshot`** (first run, or `target` was edited externally):
-   - Passes `target` to your transform function.
-   - `Transform::Update(new)` writes `target` to `snapshot`, writes `new` to `modified_snapshot`, and writes `new` to `target`.
-   - `Transform::Restore` or `Transform::Synced` discards both snapshots (ignoring missing files).
-3. **`target` matches `modified_snapshot`** (no external edits since the last sync):
-   - Reads `snapshot` and passes it to your transform function.
-   - `Transform::Update(new)` (when `new != target`) writes `snapshot` to `target`, updates `modified_snapshot` to `new`, and writes `new` to `target`.
-   - `Transform::Restore` writes `snapshot` back to `target` and discards both snapshots.
-   - `Transform::Synced` (or `Transform::Update(new)` when `new == target`) leaves all files unchanged.
+- If the target has changed externally (or no `modified_snapshot` exists), the transform receives `Transform { base: target, live: target }`:
+  - `Transformed::Update(new)` saves `target` to `snapshot`, writes `new` to `modified_snapshot`, and atomically writes `new` to `target`.
+  - `Transformed::Restore` or `Transformed::Retain` discards both snapshot files and leaves `target` untouched.
+- If the target matches `modified_snapshot` (or `LiveState::Same` is specified), the transform receives `Transform { base: snapshot, live: target }`:
+  - `Transformed::Update(new)` restores `target` from `snapshot`, writes `new` to `modified_snapshot`, and atomically writes `new` to `target`.
+  - `Transformed::Restore` writes `snapshot` back to `target` and discards both snapshot files.
+  - `Transformed::Retain` leaves all three files unchanged.
 
-All writes go through `AtomicWriteFile` (`write_all` + `commit`).
-
-## Installation
-
-```sh
-cargo add transform-patch-maintainer
-```
-
-Requires Rust **1.85+** (edition **2024**).
+All writes go through [`atomic-write-file`](https://crates.io/crates/atomic-write-file).
 
 ## Usage
 
 ```rust
 use std::convert::Infallible;
-use transform_patch_maintainer::{Patcher, Transform};
+use transform_patch_maintainer::{LiveState, Patcher, Transformed};
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let patcher = Patcher::new(
-        "config.toml",
-        ".state/config.toml.orig",
-        ".state/config.toml.patched",
-    );
+let patcher = Patcher::new(
+    "config.toml",
+    ".snapshots/config.toml.base",
+    ".snapshots/config.toml.modified",
+);
 
-    // Apply or reconcile a transform against the current file state.
-    patcher.sync(|input| -> Result<Transform<Vec<u8>>, Infallible> {
-        let text = String::from_utf8_lossy(input);
-        if text.contains("enabled = false") {
-            let updated = text.replace("enabled = false", "enabled = true");
-            Ok(Transform::Update(updated.into_bytes()))
-        } else {
-            Ok(Transform::Synced)
-        }
-    })?;
-
-    Ok(())
-}
+patcher.sync(
+    |input| {
+        let mut updated = input.base.to_vec();
+        updated.extend_from_slice(b"\n# patched\n");
+        Ok::<_, Infallible>(Transformed::Update(updated))
+    },
+    LiveState::Any,
+)?;
 ```
 
-### Restoring
-
-To revert `target` back to `snapshot` and remove both snapshot files:
+To revert the target file back to its original snapshot and remove both snapshot files:
 
 ```rust
 patcher.restore()?;
 ```
 
-### Other operations
+## Public API
 
-- `patcher.restore()`: reads `snapshot`, writes it atomically to `target`, and removes both snapshot files.
-- `patcher.discard_snapshots()`: removes `modified_snapshot` and `snapshot` without touching `target` (missing files are ignored).
-
-### Error handling
-
-- `Patcher::sync` returns `Result<(), SyncError<E>>`, where `SyncError<E>` is either:
-  - `SyncError::Io(IoError)` — includes `operation` (`IoOperation::Read`, `Write`, or `Remove`), `file` (`ErrorFile { kind: ErrorFileKind, path: PathBuf }`), and `source: std::io::Error`.
-  - `SyncError::Transform(E)` — wraps the error returned by your transform closure.
-- `Patcher::restore` and `Patcher::discard_snapshots` return `Result<(), IoError>`.
-
-## Authorship
-
-The library code was written by a human. Only this README and the code comments were written by AI.
+- `Patcher::new(target, snapshot, modified_snapshot)` — constructs a patcher for the three paths.
+- `Patcher::sync(transform, live_state)` — runs a transform closure against the resolved baseline and live contents.
+- `Patcher::restore()` — restores `target` from `snapshot` and deletes both snapshot files.
+- `Patcher::discard_snapshots()` — removes `modified_snapshot` and `snapshot` if present (ignoring `NotFound`).
+- `LiveState` — `Any` (default, auto-detect), `Changed`, or `Same`.
+- `Transform<'c>` — borrowed `base` and `live` byte slices passed to the transform closure.
+- `Transformed<C = Vec<u8>>` — `Update(C)`, `Restore`, or `Retain`.
+- Errors: `IoError`, `ErrorFile`, `ErrorFileKind`, `IoOperation`, and `SyncError<E>`.
 
 ## License
 
-Licensed under either of:
-
-- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
-- MIT license ([LICENSE-MIT](LICENSE-MIT))
-
-at your option.
+Dual-licensed under `MIT OR Apache-2.0`.

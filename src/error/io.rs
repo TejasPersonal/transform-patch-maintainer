@@ -1,46 +1,59 @@
+//! Structured I/O error types with operation and file-role context.
+
 use std::{io, path::PathBuf};
 
-/// Filesystem operation that failed.
+/// The filesystem operation that failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Operation {
+    /// Failed while reading a file.
     #[error("reading")]
     Read,
+    /// Failed while atomically writing a file.
     #[error("writing")]
     Write,
+    /// Failed while removing a file.
     #[error("removing")]
     Remove,
 }
 
-/// Role of the file involved in an [`Error`].
+/// Identifies which of the three managed files an I/O error occurred on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum FileKind {
+    /// The live target file being patched or restored.
     #[error("target")]
     Target,
+    /// The saved original (unpatched) baseline snapshot file.
     #[error("snapshot")]
     Snapshot,
+    /// The saved last-patched snapshot file used for change detection.
     #[error("modified snapshot")]
     ModifiedSnapshot,
 }
 
-/// Identifies the file on which an [`Error`] occurred.
+/// Describes the role and path of a file involved in an [`Error`].
 #[derive(Debug, thiserror::Error)]
 #[error("{kind} file `{}`", path.display())]
 pub struct File {
+    /// Role of the file within the patcher.
     pub kind: FileKind,
+    /// Filesystem path of the file.
     pub path: PathBuf,
 }
 
-/// I/O error annotated with the failing operation and target file role.
+/// An I/O error enriched with the failed [`Operation`] and target [`File`].
 #[derive(Debug, thiserror::Error)]
 #[error("failed {operation} {file}")]
 pub struct Error {
+    /// The operation that failed.
     pub operation: Operation,
+    /// Metadata identifying the file involved.
     pub file: File,
+    /// Underlying standard library I/O error.
     pub source: io::Error,
 }
 
 impl Error {
-    /// Creates a new [`Error`] for the given operation, file kind, path, and source error.
+    /// Constructs a new contextual I/O error.
     pub fn new(
         operation: Operation,
         kind: FileKind,
@@ -58,8 +71,10 @@ impl Error {
     }
 }
 
+/// Extension trait for [`io::Result<()>`] helpers used internally.
 pub(crate) trait ResultExtension {
-    /// Converts `io::ErrorKind::NotFound` into `Ok(())`.
+    /// Converts [`io::ErrorKind::NotFound`] into `Ok(())`, preserving all other
+    /// errors.
     fn ok_not_found(self) -> io::Result<()>;
 }
 

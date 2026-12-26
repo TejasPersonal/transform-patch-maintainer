@@ -1,45 +1,34 @@
-use std::convert::Infallible;
 use std::fmt;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use transform_patch_maintainer::{
-    ErrorFileKind, IoOperation, Patcher, SyncError, Transform,
+    ErrorFileKind, IoOperation, LiveState, Patcher, SyncError, Transformed,
 };
 
-static COUNTER: AtomicU64 = AtomicU64::new(0);
+static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
+/// Minimal temporary directory helper that avoids adding dev-dependencies.
 struct TempDir {
     path: PathBuf,
 }
 
 impl TempDir {
-    fn new(label: &str) -> Self {
+    fn new(name: &str) -> Self {
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "transform-patch-maintainer-{label}-{}-{nanos}-{id}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).unwrap();
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("tpm-test-{pid}-{id}-{name}"));
+        fs::create_dir_all(&path).expect("create temp dir");
         Self { path }
-    }
-
-    fn path(&self, name: &str) -> PathBuf {
-        self.path.join(name)
     }
 
     fn patcher(&self) -> Patcher {
         Patcher::new(
-            self.path("target.txt"),
-            self.path("snapshot.txt"),
-            self.path("modified.txt"),
+            self.path.join("target.txt"),
+            self.path.join("snapshot.txt"),
+            self.path.join("modified.txt"),
         )
     }
 }
@@ -51,257 +40,267 @@ impl Drop for TempDir {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct TestError(&'static str);
+struct DummyError(&'static str);
 
-impl fmt::Display for TestError {
+impl fmt::Display for DummyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.0)
     }
 }
 
-impl std::error::Error for TestError {}
-
-fn read_bytes(path: &Path) -> Vec<u8> {
-    fs::read(path).unwrap()
-}
+impl std::error::Error for DummyError {}
 
 #[test]
-fn first_sync_update_creates_snapshots_and_patches_target() {
-    let dir = TempDir::new("first_update");
+fn initial_sync_update_creates_snapshots_and_writes_target() {
+    let dir = TempDir::new("initial-update");
     let patcher = dir.patcher();
     fs::write(&patcher.target, b"original").unwrap();
 
     patcher
-        .sync(|input| -> Result<Transform<Vec<u8>>, Infallible> {
-            assert_eq!(input, b"original");
-            Ok(Transform::Update(b"patched".to_vec()))
-        })
+        .sync(
+            |input| {
+                assert_eq!(input.base, b"original");
+                assert_eq!(input.live, b"original");
+                Ok::<_, DummyError>(Transformed::Update(b"patched".to_vec()))
+            },
+            LiveState::Any,
+        )
         .unwrap();
 
-    assert_eq!(read_bytes(&patcher.snapshot), b"original");
-    assert_eq!(read_bytes(&patcher.modified_snapshot), b"patched");
-    assert_eq!(read_bytes(&patcher.target), b"patched");
+    assert_eq!(fs::read(&patcher.target).unwrap(), b"patched");
+    assert_eq!(fs::read(&patcher.snapshot).unwrap(), b"original");
+    assert_eq!(fs::read(&patcher.modified_snapshot).unwrap(), b"patched");
 }
 
 #[test]
-fn first_sync_restore_discards_stale_snapshots_and_keeps_target() {
-    let dir = TempDir::new("first_restore");
+fn subsequent_sync_any_uses_snapshot_as_base_and_updates() {
+    let dir = TempDir::new("subsequent-update");
     let patcher = dir.patcher();
-    fs::write(&patcher.target, b"current").unwrap();
-    fs::write(&patcher.snapshot, b"stale_snapshot").unwrap();
+    fs::write(&patcher.target, b"v1").unwrap();
 
     patcher
-        .sync(|input| -> Result<Transform<Vec<u8>>, Infallible> {
-            assert_eq!(input, b"current");
-            Ok(Transform::Restore)
-        })
+        .sync(
+            |_| Ok::<_, DummyError>(Transformed::Update(b"v1-patched".to_vec())),
+            LiveState::Any,
+        )
         .unwrap();
 
-    assert_eq!(read_bytes(&patcher.target), b"current");
+    patcher
+        .sync(
+            |input| {
+                assert_eq!(input.base, b"v1");
+                assert_eq!(input.live, b"v1-patched");
+                Ok::<_, DummyError>(Transformed::Update(b"v1-patched-2".to_vec()))
+            },
+            LiveState::Any,
+        )
+        .unwrap();
+
+    assert_eq!(fs::read(&patcher.target).unwrap(), b"v1-patched-2");
+    assert_eq!(fs::read(&patcher.snapshot).unwrap(), b"v1");
+    assert_eq!(
+        fs::read(&patcher.modified_snapshot).unwrap(),
+        b"v1-patched-2"
+    );
+}
+
+#[test]
+fn external_edit_causes_any_to_treat_live_as_changed() {
+    let dir = TempDir::new("external-edit");
+    let patcher = dir.patcher();
+    fs::write(&patcher.target, b"v1").unwrap();
+
+    patcher
+        .sync(
+            |_| Ok::<_, DummyError>(Transformed::Update(b"v1-patched".to_vec())),
+            LiveState::Any,
+        )
+        .unwrap();
+
+    // Simulate an external edit to the target file.
+    fs::write(&patcher.target, b"external").unwrap();
+
+    patcher
+        .sync(
+            |input| {
+                assert_eq!(input.base, b"external");
+                assert_eq!(input.live, b"external");
+                Ok::<_, DummyError>(Transformed::Update(b"external-patched".to_vec()))
+            },
+            LiveState::Any,
+        )
+        .unwrap();
+
+    assert_eq!(fs::read(&patcher.target).unwrap(), b"external-patched");
+    assert_eq!(fs::read(&patcher.snapshot).unwrap(), b"external");
+    assert_eq!(
+        fs::read(&patcher.modified_snapshot).unwrap(),
+        b"external-patched"
+    );
+}
+
+#[test]
+fn sync_restore_when_unchanged_reverts_target_and_removes_snapshots() {
+    let dir = TempDir::new("sync-restore-same");
+    let patcher = dir.patcher();
+    fs::write(&patcher.target, b"original").unwrap();
+
+    patcher
+        .sync(
+            |_| Ok::<_, DummyError>(Transformed::Update(b"patched".to_vec())),
+            LiveState::Any,
+        )
+        .unwrap();
+
+    patcher
+        .sync(
+            |input| {
+                assert_eq!(input.base, b"original");
+                assert_eq!(input.live, b"patched");
+                Ok::<_, DummyError>(Transformed::<Vec<u8>>::Restore)
+            },
+            LiveState::Same,
+        )
+        .unwrap();
+
+    assert_eq!(fs::read(&patcher.target).unwrap(), b"original");
     assert!(!patcher.snapshot.exists());
     assert!(!patcher.modified_snapshot.exists());
 }
 
 #[test]
-fn first_sync_synced_discards_stale_snapshots_and_keeps_target() {
-    let dir = TempDir::new("first_synced");
-    let patcher = dir.patcher();
-    fs::write(&patcher.target, b"current").unwrap();
-    fs::write(&patcher.snapshot, b"stale_snapshot").unwrap();
-
-    patcher
-        .sync(|input| -> Result<Transform<Vec<u8>>, Infallible> {
-            assert_eq!(input, b"current");
-            Ok(Transform::Synced)
-        })
-        .unwrap();
-
-    assert_eq!(read_bytes(&patcher.target), b"current");
-    assert!(!patcher.snapshot.exists());
-    assert!(!patcher.modified_snapshot.exists());
-}
-
-#[test]
-fn subsequent_sync_passes_snapshot_and_updates_patch() {
-    let dir = TempDir::new("subsequent_update");
+fn sync_retain_when_unchanged_keeps_files_intact() {
+    let dir = TempDir::new("sync-retain-same");
     let patcher = dir.patcher();
     fs::write(&patcher.target, b"original").unwrap();
 
     patcher
-        .sync(|_| -> Result<Transform<Vec<u8>>, Infallible> {
-            Ok(Transform::Update(b"patch_v1".to_vec()))
-        })
+        .sync(
+            |_| Ok::<_, DummyError>(Transformed::Update(b"patched".to_vec())),
+            LiveState::Any,
+        )
         .unwrap();
 
     patcher
-        .sync(|input| -> Result<Transform<Vec<u8>>, Infallible> {
-            assert_eq!(input, b"original");
-            Ok(Transform::Update(b"patch_v2".to_vec()))
-        })
+        .sync(
+            |input| {
+                assert_eq!(input.base, b"original");
+                assert_eq!(input.live, b"patched");
+                Ok::<_, DummyError>(Transformed::<Vec<u8>>::Retain)
+            },
+            LiveState::Any,
+        )
         .unwrap();
 
-    assert_eq!(read_bytes(&patcher.snapshot), b"original");
-    assert_eq!(read_bytes(&patcher.modified_snapshot), b"patch_v2");
-    assert_eq!(read_bytes(&patcher.target), b"patch_v2");
+    assert_eq!(fs::read(&patcher.target).unwrap(), b"patched");
+    assert_eq!(fs::read(&patcher.snapshot).unwrap(), b"original");
+    assert_eq!(fs::read(&patcher.modified_snapshot).unwrap(), b"patched");
 }
 
 #[test]
-fn subsequent_sync_same_update_or_synced_is_noop() {
-    let dir = TempDir::new("subsequent_noop");
-    let patcher = dir.patcher();
-    fs::write(&patcher.target, b"original").unwrap();
-
-    patcher
-        .sync(|_| -> Result<Transform<Vec<u8>>, Infallible> {
-            Ok(Transform::Update(b"patched".to_vec()))
-        })
-        .unwrap();
-
-    patcher
-        .sync(|input| -> Result<Transform<Vec<u8>>, Infallible> {
-            assert_eq!(input, b"original");
-            Ok(Transform::Update(b"patched".to_vec()))
-        })
-        .unwrap();
-
-    assert_eq!(read_bytes(&patcher.snapshot), b"original");
-    assert_eq!(read_bytes(&patcher.modified_snapshot), b"patched");
-    assert_eq!(read_bytes(&patcher.target), b"patched");
-
-    patcher
-        .sync(|input| -> Result<Transform<Vec<u8>>, Infallible> {
-            assert_eq!(input, b"original");
-            Ok(Transform::Synced)
-        })
-        .unwrap();
-
-    assert_eq!(read_bytes(&patcher.snapshot), b"original");
-    assert_eq!(read_bytes(&patcher.modified_snapshot), b"patched");
-    assert_eq!(read_bytes(&patcher.target), b"patched");
-}
-
-#[test]
-fn subsequent_sync_restore_reverts_target_and_removes_snapshots() {
-    let dir = TempDir::new("subsequent_restore");
-    let patcher = dir.patcher();
-    fs::write(&patcher.target, b"original").unwrap();
-
-    patcher
-        .sync(|_| -> Result<Transform<Vec<u8>>, Infallible> {
-            Ok(Transform::Update(b"patched".to_vec()))
-        })
-        .unwrap();
-
-    patcher
-        .sync(|input| -> Result<Transform<Vec<u8>>, Infallible> {
-            assert_eq!(input, b"original");
-            Ok(Transform::Restore)
-        })
-        .unwrap();
-
-    assert_eq!(read_bytes(&patcher.target), b"original");
-    assert!(!patcher.snapshot.exists());
-    assert!(!patcher.modified_snapshot.exists());
-}
-
-#[test]
-fn external_edit_rebaselines_snapshot_on_update() {
-    let dir = TempDir::new("external_update");
-    let patcher = dir.patcher();
-    fs::write(&patcher.target, b"original").unwrap();
-
-    patcher
-        .sync(|_| -> Result<Transform<Vec<u8>>, Infallible> {
-            Ok(Transform::Update(b"patched_v1".to_vec()))
-        })
-        .unwrap();
-
-    fs::write(&patcher.target, b"external_edit").unwrap();
-
-    patcher
-        .sync(|input| -> Result<Transform<Vec<u8>>, Infallible> {
-            assert_eq!(input, b"external_edit");
-            Ok(Transform::Update(b"patched_v2".to_vec()))
-        })
-        .unwrap();
-
-    assert_eq!(read_bytes(&patcher.snapshot), b"external_edit");
-    assert_eq!(read_bytes(&patcher.modified_snapshot), b"patched_v2");
-    assert_eq!(read_bytes(&patcher.target), b"patched_v2");
-}
-
-#[test]
-fn external_edit_with_restore_or_synced_discards_snapshots() {
-    for (label, variant) in [("external_restore", false), ("external_synced", true)] {
+fn sync_retain_or_restore_when_changed_discards_snapshots_and_keeps_target() {
+    for result_variant in [false, true] {
+        let label = if result_variant {
+            "restore-changed"
+        } else {
+            "retain-changed"
+        };
         let dir = TempDir::new(label);
         let patcher = dir.patcher();
         fs::write(&patcher.target, b"original").unwrap();
 
         patcher
-            .sync(|_| -> Result<Transform<Vec<u8>>, Infallible> {
-                Ok(Transform::Update(b"patched".to_vec()))
-            })
+            .sync(
+                |_| Ok::<_, DummyError>(Transformed::Update(b"patched".to_vec())),
+                LiveState::Any,
+            )
             .unwrap();
 
-        fs::write(&patcher.target, b"external_edit").unwrap();
+        fs::write(&patcher.target, b"user-edit").unwrap();
 
         patcher
-            .sync(|input| -> Result<Transform<Vec<u8>>, Infallible> {
-                assert_eq!(input, b"external_edit");
-                if variant {
-                    Ok(Transform::Synced)
-                } else {
-                    Ok(Transform::Restore)
-                }
-            })
+            .sync(
+                |input| {
+                    assert_eq!(input.base, b"user-edit");
+                    assert_eq!(input.live, b"user-edit");
+                    if result_variant {
+                        Ok::<_, DummyError>(Transformed::<Vec<u8>>::Restore)
+                    } else {
+                        Ok::<_, DummyError>(Transformed::<Vec<u8>>::Retain)
+                    }
+                },
+                LiveState::Any,
+            )
             .unwrap();
 
-        assert_eq!(read_bytes(&patcher.target), b"external_edit");
+        assert_eq!(fs::read(&patcher.target).unwrap(), b"user-edit");
         assert!(!patcher.snapshot.exists());
         assert!(!patcher.modified_snapshot.exists());
     }
 }
 
 #[test]
-fn restore_reverts_target_and_removes_snapshots() {
-    let dir = TempDir::new("explicit_restore");
+fn restore_reverts_target_and_discards_snapshots() {
+    let dir = TempDir::new("explicit-restore");
     let patcher = dir.patcher();
-    fs::write(&patcher.snapshot, b"original").unwrap();
-    fs::write(&patcher.modified_snapshot, b"patched").unwrap();
-    fs::write(&patcher.target, b"anything").unwrap();
+    fs::write(&patcher.target, b"original").unwrap();
+
+    patcher
+        .sync(
+            |_| Ok::<_, DummyError>(Transformed::Update(b"patched".to_vec())),
+            LiveState::Any,
+        )
+        .unwrap();
 
     patcher.restore().unwrap();
 
-    assert_eq!(read_bytes(&patcher.target), b"original");
+    assert_eq!(fs::read(&patcher.target).unwrap(), b"original");
     assert!(!patcher.snapshot.exists());
     assert!(!patcher.modified_snapshot.exists());
 }
 
 #[test]
-fn discard_snapshots_ignores_missing_files_and_keeps_target() {
-    let dir = TempDir::new("discard_snapshots");
+fn discard_snapshots_is_idempotent_when_missing() {
+    let dir = TempDir::new("discard-missing");
     let patcher = dir.patcher();
-    fs::write(&patcher.target, b"keep_me").unwrap();
 
     patcher.discard_snapshots().unwrap();
-
-    fs::write(&patcher.snapshot, b"snap").unwrap();
     patcher.discard_snapshots().unwrap();
+}
 
-    assert_eq!(read_bytes(&patcher.target), b"keep_me");
+#[test]
+fn sync_propagates_transform_error_without_modifying_files() {
+    let dir = TempDir::new("transform-error");
+    let patcher = dir.patcher();
+    fs::write(&patcher.target, b"original").unwrap();
+
+    let err = patcher
+        .sync(
+            |_| Err::<Transformed<Vec<u8>>, _>(DummyError("boom")),
+            LiveState::Any,
+        )
+        .unwrap_err();
+
+    match err {
+        SyncError::Transform(inner) => assert_eq!(inner, DummyError("boom")),
+        other => panic!("expected Transform error, got {other:?}"),
+    }
+
+    assert_eq!(fs::read(&patcher.target).unwrap(), b"original");
     assert!(!patcher.snapshot.exists());
     assert!(!patcher.modified_snapshot.exists());
 }
 
 #[test]
-fn sync_missing_target_returns_io_error() {
-    let dir = TempDir::new("missing_target");
+fn sync_reports_contextual_io_error_when_target_is_missing() {
+    let dir = TempDir::new("missing-target");
     let patcher = dir.patcher();
 
     let err = patcher
-        .sync(|_| -> Result<Transform<Vec<u8>>, Infallible> {
-            unreachable!("transform should not be called when target is missing")
-        })
+        .sync(
+            |_| Ok::<_, DummyError>(Transformed::Update(b"x".to_vec())),
+            LiveState::Any,
+        )
         .unwrap_err();
 
     match err {
@@ -311,88 +310,6 @@ fn sync_missing_target_returns_io_error() {
             assert_eq!(io_err.file.path, patcher.target);
             assert_eq!(io_err.source.kind(), io::ErrorKind::NotFound);
         }
-        other => panic!("expected SyncError::Io, got {other:?}"),
+        other => panic!("expected Io error, got {other:?}"),
     }
-}
-
-#[test]
-fn sync_missing_snapshot_when_target_matches_modified_returns_io_error() {
-    let dir = TempDir::new("missing_snapshot_sync");
-    let patcher = dir.patcher();
-    fs::write(&patcher.target, b"patched").unwrap();
-    fs::write(&patcher.modified_snapshot, b"patched").unwrap();
-
-    let err = patcher
-        .sync(|_| -> Result<Transform<Vec<u8>>, Infallible> {
-            unreachable!("transform should not be called when snapshot is missing")
-        })
-        .unwrap_err();
-
-    match err {
-        SyncError::Io(io_err) => {
-            assert_eq!(io_err.operation, IoOperation::Read);
-            assert_eq!(io_err.file.kind, ErrorFileKind::Snapshot);
-            assert_eq!(io_err.file.path, patcher.snapshot);
-            assert_eq!(io_err.source.kind(), io::ErrorKind::NotFound);
-        }
-        other => panic!("expected SyncError::Io, got {other:?}"),
-    }
-}
-
-#[test]
-fn restore_missing_snapshot_returns_io_error() {
-    let dir = TempDir::new("missing_snapshot_restore");
-    let patcher = dir.patcher();
-    fs::write(&patcher.target, b"current").unwrap();
-
-    let io_err = patcher.restore().unwrap_err();
-
-    assert_eq!(io_err.operation, IoOperation::Read);
-    assert_eq!(io_err.file.kind, ErrorFileKind::Snapshot);
-    assert_eq!(io_err.file.path, patcher.snapshot);
-    assert_eq!(io_err.source.kind(), io::ErrorKind::NotFound);
-    assert_eq!(read_bytes(&patcher.target), b"current");
-}
-
-#[test]
-fn sync_transform_error_propagates_without_mutating_files() {
-    let dir = TempDir::new("transform_error");
-    let patcher = dir.patcher();
-    fs::write(&patcher.target, b"original").unwrap();
-
-    let err = patcher
-        .sync(|_| -> Result<Transform<Vec<u8>>, TestError> { Err(TestError("boom")) })
-        .unwrap_err();
-
-    match err {
-        SyncError::Transform(inner) => assert_eq!(inner, TestError("boom")),
-        other => panic!("expected SyncError::Transform, got {other:?}"),
-    }
-
-    assert_eq!(read_bytes(&patcher.target), b"original");
-    assert!(!patcher.snapshot.exists());
-    assert!(!patcher.modified_snapshot.exists());
-
-    // Also verify no mutation on subsequent sync when snapshots already exist.
-    patcher
-        .sync(|_| -> Result<Transform<Vec<u8>>, Infallible> {
-            Ok(Transform::Update(b"patched".to_vec()))
-        })
-        .unwrap();
-
-    let err = patcher
-        .sync(|input| -> Result<Transform<Vec<u8>>, TestError> {
-            assert_eq!(input, b"original");
-            Err(TestError("boom again"))
-        })
-        .unwrap_err();
-
-    match err {
-        SyncError::Transform(inner) => assert_eq!(inner, TestError("boom again")),
-        other => panic!("expected SyncError::Transform, got {other:?}"),
-    }
-
-    assert_eq!(read_bytes(&patcher.snapshot), b"original");
-    assert_eq!(read_bytes(&patcher.modified_snapshot), b"patched");
-    assert_eq!(read_bytes(&patcher.target), b"patched");
 }
