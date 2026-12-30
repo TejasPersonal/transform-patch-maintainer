@@ -13,10 +13,10 @@ It reconciles a transform function against a saved original snapshot, a snapshot
 
 When `Patcher::sync` runs, it compares the current target file against `modified_snapshot` (unless overridden via `LiveState`):
 
-- If the target has changed externally (or no `modified_snapshot` exists), the transform receives `Transform { base: target, live: target }`:
+- If the target has changed externally (or no `modified_snapshot` exists), the transform receives `Transform { target, snapshot: None }` (so both `input.base()` and `input.live()` return `target`):
   - `Transformed::Update(new)` saves `target` to `snapshot`, writes `new` to `modified_snapshot`, and atomically writes `new` to `target`.
   - `Transformed::Restore` or `Transformed::Retain` discards both snapshot files and leaves `target` untouched.
-- If the target matches `modified_snapshot` (or `LiveState::Same` is specified), the transform receives `Transform { base: snapshot, live: target }`:
+- If the target matches `modified_snapshot` (or `LiveState::Same` is specified), the transform receives `Transform { target, snapshot: Some(snapshot) }` (so `input.base()` returns `snapshot` and `input.live()` returns `target`):
   - `Transformed::Update(new)` restores `target` from `snapshot`, writes `new` to `modified_snapshot`, and atomically writes `new` to `target`.
   - `Transformed::Restore` writes `snapshot` back to `target` and discards both snapshot files.
   - `Transformed::Retain` leaves all three files unchanged.
@@ -37,8 +37,11 @@ let patcher = Patcher::new(
 
 patcher.sync(
     |input| {
-        let mut updated = input.base.to_vec();
+        let mut updated = input.base().content.to_vec();
         updated.extend_from_slice(b"\n# patched\n");
+        if updated == input.live().content {
+            return Ok::<_, Infallible>(Transformed::Retain);
+        }
         Ok::<_, Infallible>(Transformed::Update(updated))
     },
     LiveState::Any,
@@ -58,7 +61,8 @@ patcher.restore()?;
 - `Patcher::restore()` — restores `target` from `snapshot` and deletes both snapshot files.
 - `Patcher::discard_snapshots()` — removes `modified_snapshot` and `snapshot` if present (ignoring `NotFound`).
 - `LiveState` — `Any` (default, auto-detect), `Changed`, or `Same`.
-- `Transform<'c>` — borrowed `base` and `live` byte slices passed to the transform closure.
+- `File<'c>` — borrowed `path` and `content` byte slice for a file passed to the transform closure.
+- `Transform<'c>` — holds `target: File<'c>` and `snapshot: Option<File<'c>>`, with `base()` (`snapshot.unwrap_or(target)`) and `live()` (`target`) helpers.
 - `Transformed<C = Vec<u8>>` — `Update(C)`, `Restore`, or `Retain`.
 - Errors: `IoError`, `ErrorFile`, `ErrorFileKind`, `IoOperation`, and `SyncError<E>`.
 

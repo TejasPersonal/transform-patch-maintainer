@@ -37,22 +37,46 @@ pub enum LiveState {
     /// target, the target is treated as [`LiveState::Changed`].
     #[default]
     Any,
-    /// Treat the target file as externally modified, using its current
-    /// contents as both `base` and `live` inputs to the transform.
+    /// Treat the target file as externally modified, passing only `target`
+    /// (`snapshot: None`) so both [`Transform::base`] and [`Transform::live`]
+    /// refer to the target file.
     Changed,
-    /// Treat the target file as unchanged from the last patch, using the
-    /// stored snapshot as `base` and the current target as `live`.
+    /// Treat the target file as unchanged from the last patch, passing both
+    /// `target` and `snapshot: Some(...)` so [`Transform::base`] returns the
+    /// snapshot and [`Transform::live`] returns the target.
     Same,
 }
 
-/// Byte slices passed to the transform closure during [`Patcher::sync`].
+/// Borrowed path and contents of a file passed to a transform closure.
+#[derive(Debug, Clone, Copy)]
+pub struct File<'c> {
+    /// Path to the file on disk.
+    pub path: &'c Path,
+    /// Full byte contents of the file.
+    pub content: &'c [u8],
+}
+
+/// Files passed to the transform closure during [`Patcher::sync`].
 #[derive(Debug, Clone, Copy)]
 pub struct Transform<'c> {
-    /// Baseline content to transform from: either the live target (when
-    /// treated as changed) or the saved original snapshot (when unchanged).
-    pub base: &'c [u8],
-    /// Current contents of the target file on disk.
-    pub live: &'c [u8],
+    /// Current live target file on disk.
+    pub target: File<'c>,
+    /// Saved original baseline snapshot when the target has not changed
+    /// externally, or `None` when transforming the target directly.
+    pub snapshot: Option<File<'c>>,
+}
+
+impl<'c> Transform<'c> {
+    /// Returns the baseline file to transform from: `snapshot` if present,
+    /// otherwise `target`.
+    pub fn base(&self) -> File<'c> {
+        self.snapshot.unwrap_or(self.target)
+    }
+
+    /// Returns the live target file on disk.
+    pub fn live(&self) -> File<'c> {
+        self.target
+    }
 }
 
 /// Outcome returned by a transform closure passed to [`Patcher::sync`].
@@ -179,7 +203,8 @@ impl Patcher {
     ///
     /// - **`LiveState::Changed`** (or `Any` when the modified snapshot is
     ///   missing or differs from the target):
-    ///   - Passes `Transform { base: &target, live: &target }` to `transform`.
+    ///   - Passes `Transform { target, snapshot: None }` to `transform` (so
+    ///     both `base()` and `live()` return `target`).
     ///   - On `Transformed::Update(new)`, records the current target as
     ///     `snapshot`, writes `new` to `modified_snapshot`, and atomically
     ///     writes `new` to `target`.
@@ -187,7 +212,8 @@ impl Patcher {
     ///     snapshot files and leaves `target` untouched.
     /// - **`LiveState::Same`** (or `Any` when the modified snapshot matches
     ///   the target):
-    ///   - Reads `snapshot` and passes `Transform { base: &snapshot, live: &target }`.
+    ///   - Reads `snapshot` and passes `Transform { target, snapshot: Some(snapshot) }`
+    ///     (so `base()` returns `snapshot` and `live()` returns `target`).
     ///   - On `Transformed::Update(new)`, writes `snapshot` to `target`,
     ///     updates `modified_snapshot` to `new`, and writes `new` to `target`.
     ///   - On `Transformed::Restore`, writes `snapshot` to `target` and
@@ -212,11 +238,16 @@ impl Patcher {
             known => known,
         };
 
+        let target_file = File {
+            path: &self.target,
+            content: &target,
+        };
+
         // Branch 1: Target changed externally (or no prior patch exists).
         if live_state == LiveState::Changed {
             let input = Transform {
-                base: &target,
-                live: &target,
+                target: target_file,
+                snapshot: None,
             };
 
             let Transformed::Update(new) = transform(input).map_err(SyncError::Transform)? else {
@@ -233,8 +264,11 @@ impl Patcher {
         // Branch 2: Target matches the last patch; reconcile against the snapshot.
         let snapshot = self.read_snapshot()?;
         let input = Transform {
-            base: &snapshot,
-            live: &target,
+            target: target_file,
+            snapshot: Some(File {
+                path: &self.snapshot,
+                content: &snapshot,
+            }),
         };
 
         match transform(input).map_err(SyncError::Transform)? {
