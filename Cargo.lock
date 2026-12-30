@@ -154,7 +154,7 @@ dependencies = [
 
 [[package]]
 name = "transform-patch-maintainer"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "atomic-write-file",
  "thiserror",

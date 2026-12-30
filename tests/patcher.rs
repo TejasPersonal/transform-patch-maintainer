@@ -59,9 +59,6 @@ fn initial_sync_update_creates_snapshots_and_writes_target() {
     patcher
         .sync(
             |input| {
-                assert_eq!(input.target.path, patcher.target);
-                assert_eq!(input.target.content, b"original");
-                assert!(input.snapshot.is_none());
                 assert_eq!(input.base().path, patcher.target);
                 assert_eq!(input.base().content, b"original");
                 assert_eq!(input.live().path, patcher.target);
@@ -93,11 +90,6 @@ fn subsequent_sync_any_uses_snapshot_as_base_and_updates() {
     patcher
         .sync(
             |input| {
-                assert_eq!(input.target.path, patcher.target);
-                assert_eq!(input.target.content, b"v1-patched");
-                let snapshot = input.snapshot.expect("snapshot should be present");
-                assert_eq!(snapshot.path, patcher.snapshot);
-                assert_eq!(snapshot.content, b"v1");
                 assert_eq!(input.base().path, patcher.snapshot);
                 assert_eq!(input.base().content, b"v1");
                 assert_eq!(input.live().path, patcher.target);
@@ -135,9 +127,6 @@ fn external_edit_causes_any_to_treat_live_as_changed() {
     patcher
         .sync(
             |input| {
-                assert_eq!(input.target.path, patcher.target);
-                assert_eq!(input.target.content, b"external");
-                assert!(input.snapshot.is_none());
                 assert_eq!(input.base().path, patcher.target);
                 assert_eq!(input.base().content, b"external");
                 assert_eq!(input.live().path, patcher.target);
@@ -172,11 +161,6 @@ fn sync_restore_when_unchanged_reverts_target_and_removes_snapshots() {
     patcher
         .sync(
             |input| {
-                assert_eq!(input.target.path, patcher.target);
-                assert_eq!(input.target.content, b"patched");
-                let snapshot = input.snapshot.expect("snapshot should be present");
-                assert_eq!(snapshot.path, patcher.snapshot);
-                assert_eq!(snapshot.content, b"original");
                 assert_eq!(input.base().path, patcher.snapshot);
                 assert_eq!(input.base().content, b"original");
                 assert_eq!(input.live().path, patcher.target);
@@ -208,11 +192,6 @@ fn sync_retain_when_unchanged_keeps_files_intact() {
     patcher
         .sync(
             |input| {
-                assert_eq!(input.target.path, patcher.target);
-                assert_eq!(input.target.content, b"patched");
-                let snapshot = input.snapshot.expect("snapshot should be present");
-                assert_eq!(snapshot.path, patcher.snapshot);
-                assert_eq!(snapshot.content, b"original");
                 assert_eq!(input.base().path, patcher.snapshot);
                 assert_eq!(input.base().content, b"original");
                 assert_eq!(input.live().path, patcher.target);
@@ -252,9 +231,6 @@ fn sync_retain_or_restore_when_changed_discards_snapshots_and_keeps_target() {
         patcher
             .sync(
                 |input| {
-                    assert_eq!(input.target.path, patcher.target);
-                    assert_eq!(input.target.content, b"user-edit");
-                    assert!(input.snapshot.is_none());
                     assert_eq!(input.base().path, patcher.target);
                     assert_eq!(input.base().content, b"user-edit");
                     assert_eq!(input.live().path, patcher.target);

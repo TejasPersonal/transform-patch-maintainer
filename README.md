@@ -62,7 +62,7 @@ patcher.restore()?;
 - `Patcher::discard_snapshots()` — removes `modified_snapshot` and `snapshot` if present (ignoring `NotFound`).
 - `LiveState` — `Any` (default, auto-detect), `Changed`, or `Same`.
 - `File<'c>` — borrowed `path` and `content` byte slice for a file passed to the transform closure.
-- `Transform<'c>` — holds `target: File<'c>` and `snapshot: Option<File<'c>>`, with `base()` (`snapshot.unwrap_or(target)`) and `live()` (`target`) helpers.
+- `Transform<'c>` — opaque input passed to the transform closure, exposing `base()` (the baseline file to transform from) and `live()` (the current target file on disk).
 - `Transformed<C = Vec<u8>>` — `Update(C)`, `Restore`, or `Retain`.
 - Errors: `IoError`, `ErrorFile`, `ErrorFileKind`, `IoOperation`, and `SyncError<E>`.
 

@@ -59,11 +59,8 @@ pub struct File<'c> {
 /// Files passed to the transform closure during [`Patcher::sync`].
 #[derive(Debug, Clone, Copy)]
 pub struct Transform<'c> {
-    /// Current live target file on disk.
-    pub target: File<'c>,
-    /// Saved original baseline snapshot when the target has not changed
-    /// externally, or `None` when transforming the target directly.
-    pub snapshot: Option<File<'c>>,
+    target: File<'c>,
+    snapshot: Option<File<'c>>,
 }
 
 impl<'c> Transform<'c> {

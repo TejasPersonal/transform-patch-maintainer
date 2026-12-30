@@ -1,6 +1,6 @@
 [package]
 name = "transform-patch-maintainer"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Restorable and dynamic file patch maintainer that reconciles transforms against snapshots and external edits with atomic writes"
